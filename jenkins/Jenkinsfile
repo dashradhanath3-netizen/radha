@@ -2,14 +2,11 @@ pipeline {
   agent any
 
   environment {
-    AWS_REGION   = 'ap-south-1'
-    ACCOUNT_ID   = '556868211267'          // <-- your AWS account id
-    ECR_REPO     = "${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/prodapp/app"
-    ASG_NAME     = 'prodapp-prod-asg'       // matches terraform output asg_name
-    IMAGE_TAG    = "${env.GIT_COMMIT.take(7)}"
-    // 'aws-deployer' = Jenkins credential (AWS access key/secret of the
-    // jenkins IAM user created by Terraform). Prefer an IAM role on the
-    // Jenkins host in real setups.
+    AWS_REGION = 'ap-south-1'
+    ACCOUNT_ID = '556868211267'
+    ECR_REPO   = "${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com/prodapp/app"
+    ASG_NAME   = 'prodapp-prod-asg'
+    IMAGE_TAG  = "${env.GIT_COMMIT.take(7)}"
   }
 
   options {
@@ -24,9 +21,6 @@ pipeline {
     }
 
     stage('Install & Test') {
-      agent {
-        docker { image 'node:20-alpine'; reuseNode true }
-      }
       steps {
         dir('app') {
           sh 'npm ci'
@@ -49,50 +43,39 @@ pipeline {
 
     stage('Push to ECR') {
       steps {
-        withCredentials([[
-          $class: 'AmazonWebServicesCredentialsBinding',
-          credentialsId: 'aws-deployer'
-        ]]) {
-          sh """
-            aws ecr get-login-password --region ${AWS_REGION} \
-              | docker login --username AWS --password-stdin ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
-            docker push ${ECR_REPO}:${IMAGE_TAG}
-            docker push ${ECR_REPO}:latest
-          """
-        }
+        sh """
+          aws ecr get-login-password --region ${AWS_REGION} \
+            | docker login --username AWS --password-stdin ${ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com
+          docker push ${ECR_REPO}:${IMAGE_TAG}
+          docker push ${ECR_REPO}:latest
+        """
       }
     }
 
     stage('Deploy (ASG instance refresh)') {
       steps {
-        withCredentials([[
-          $class: 'AmazonWebServicesCredentialsBinding',
-          credentialsId: 'aws-deployer'
-        ]]) {
-          sh """
-            REFRESH_ID=\$(aws autoscaling start-instance-refresh \
-              --auto-scaling-group-name ${ASG_NAME} \
-              --region ${AWS_REGION} \
-              --preferences '{"MinHealthyPercentage":50,"InstanceWarmup":120}' \
-              --query InstanceRefreshId --output text)
-            echo "Started instance refresh: \$REFRESH_ID"
+        sh """
+          REFRESH_ID=\$(aws autoscaling start-instance-refresh \
+            --auto-scaling-group-name ${ASG_NAME} \
+            --region ${AWS_REGION} \
+            --preferences '{"MinHealthyPercentage":50,"InstanceWarmup":120}' \
+            --query InstanceRefreshId --output text)
+          echo "Started instance refresh: \$REFRESH_ID"
 
-            # Poll until the rollout completes
-            while true; do
-              STATUS=\$(aws autoscaling describe-instance-refreshes \
-                --auto-scaling-group-name ${ASG_NAME} \
-                --instance-refresh-ids \$REFRESH_ID \
-                --region ${AWS_REGION} \
-                --query 'InstanceRefreshes[0].Status' --output text)
-              echo "Refresh status: \$STATUS"
-              case \$STATUS in
-                Successful) echo "Deploy complete"; break ;;
-                Failed|Cancelled) echo "Deploy failed"; exit 1 ;;
-                *) sleep 20 ;;
-              esac
-            done
-          """
-        }
+          while true; do
+            STATUS=\$(aws autoscaling describe-instance-refreshes \
+              --auto-scaling-group-name ${ASG_NAME} \
+              --instance-refresh-ids \$REFRESH_ID \
+              --region ${AWS_REGION} \
+              --query 'InstanceRefreshes[0].Status' --output text)
+            echo "Refresh status: \$STATUS"
+            case \$STATUS in
+              Successful) echo "Deploy complete"; break ;;
+              Failed|Cancelled) echo "Deploy failed"; exit 1 ;;
+              *) sleep 20 ;;
+            esac
+          done
+        """
       }
     }
   }
